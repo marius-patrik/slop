@@ -298,6 +298,54 @@ fn segment(seg: &str, node: &Node, env: &SurfaceEnv, st: &NodeState) -> Seg {
                 Seg::Match(10) } else { Seg::NoMatch };
         }
     }
+    // At-rule variants from app CSS (@layer base, @media (...),
+    // @supports (...)): cascade layers always apply (lowest class,
+    // unlayered wins); media conditions evaluate against the env;
+    // supports/container conditions we cannot evaluate drop by name.
+    if seg.starts_with("@layer") {
+        return Seg::Match(5);
+    }
+    if let Some(cond) = seg.strip_prefix("@media") {
+        let cond = cond.trim();
+        let mut verdict = Seg::Match(15);
+        for part in cond.split(" and ") {
+            let part = part.trim().trim_matches(|c| c == '(' || c == ')');
+            let m = match part.split_once(':') {
+                Some(("min-width", v)) => parse_len_px(v)
+                    .map(|px| env.viewport_width_px >= px),
+                Some(("max-width", v)) => parse_len_px(v)
+                    .map(|px| env.viewport_width_px <= px),
+                Some(("min-height", v)) => parse_len_px(v)
+                    .map(|px| env.viewport_height_px >= px),
+                Some(("max-height", v)) => parse_len_px(v)
+                    .map(|px| env.viewport_height_px <= px),
+                Some(("prefers-color-scheme", v)) =>
+                    Some((v.trim() == "dark") == env.dark),
+                Some(("prefers-reduced-motion", v)) =>
+                    Some((v.trim() == "reduce") == env.reduced_motion),
+                Some(("pointer", v)) =>
+                    Some((v.trim() == "coarse") == env.pointer_coarse),
+                Some(("hover", v)) =>
+                    Some((v.trim() == "none") == env.pointer_coarse),
+                _ => None,
+            };
+            match m {
+                Some(true) => {}
+                Some(false) => { verdict = Seg::NoMatch; break; }
+                None => {
+                    verdict = Seg::Unknown(format!(
+                        "media condition '{part}' not evaluated"));
+                    break;
+                }
+            }
+        }
+        return verdict;
+    }
+    if seg.starts_with("@supports") || seg.starts_with("@container")
+        || seg.starts_with("@scope") {
+        return Seg::Unknown(format!(
+            "at-rule variant '{seg}' not evaluated by surfaces"));
+    }
     // Container variants: @md, @max-md, @min-[400px], @[400px]
     if let Some(rest0) = seg.strip_prefix('@') {
         // Named container suffix (@md/sidebar) selects the container;
@@ -1314,9 +1362,13 @@ fn apply_extra(style: &mut Style, env: &SurfaceEnv,
                 set_px!(border_width, px(v));
             }
             // sr-only clip: visually hidden, keep for a11y tree.
+            // clip:auto (not-sr-only) restores visibility.
             "clip" | "clip-path" => {
                 if v.contains("rect(0") || v.contains("inset(50%") {
                     style.visibility = Some("hidden".into());
+                    applied.push(prop.clone());
+                } else if v == "auto" || v == "none" {
+                    style.visibility = Some("visible".into());
                     applied.push(prop.clone());
                 } else {
                     dropped.push((prop.clone(),
@@ -1409,7 +1461,14 @@ fn apply_extra(style: &mut Style, env: &SurfaceEnv,
             "line-height" => {
                 if v == "normal" { applied.push(prop.clone()); }
                 else if let Ok(n) = v.parse::<f32>() {
+                    // Unitless line-height is a factor, never px.
                     style.line_height_ratio = Some(n);
+                    style.line_height = None;
+                    applied.push(prop.clone());
+                } else if let Some(n) = v.strip_suffix('%')
+                    .and_then(|x| x.trim().parse::<f32>().ok()) {
+                    style.line_height_ratio = Some(n / 100.0);
+                    style.line_height = None;
                     applied.push(prop.clone());
                 } else { set_px!(line_height, px_strict(v)); }
             }
@@ -1444,6 +1503,63 @@ fn apply_extra(style: &mut Style, env: &SurfaceEnv,
                     _ => dropped.push((prop.clone(),
                         format!("unparseable {prop} '{v}'"))),
                 }
+            }
+            // Logical shorthands: padding-inline/-block,
+            // margin-inline/-block, inset-inline/-block (1-2 values).
+            "padding-inline" | "padding-block" | "margin-inline"
+            | "margin-block" | "inset-inline" | "inset-block" => {
+                let parts = split_ws_top(v);
+                let first = parts.first().map(|s| s.as_str()).unwrap_or(v);
+                let second = parts.get(1).map(|s| s.as_str())
+                    .unwrap_or(first);
+                let ok = match prop.as_str() {
+                    "inset-inline" | "inset-block" => {
+                        let sides = if prop == "inset-inline" {
+                            ["left", "right"] } else { ["top", "bottom"] };
+                        let mut ok = true;
+                        for (side, part) in sides.iter()
+                            .zip([first, second].iter()) {
+                            if *part == "auto" { continue; }
+                            match css_length(part, env, font_px) {
+                                Some(l) => {
+                                    let inset = style.inset
+                                        .get_or_insert_with(Default::default);
+                                    match *side {
+                                        "top" => inset.top = Some(l),
+                                        "right" => inset.right = Some(l),
+                                        "bottom" => inset.bottom = Some(l),
+                                        _ => inset.left = Some(l),
+                                    }
+                                }
+                                None => { ok = false; break; }
+                            }
+                        }
+                        ok
+                    }
+                    _ => {
+                        match (px(first), px(second)) {
+                            (Some(a), Some(b)) => {
+                                let edges = if prop.starts_with("padding") {
+                                    style.padding
+                                        .get_or_insert_with(Default::default)
+                                } else {
+                                    style.margin
+                                        .get_or_insert_with(Default::default)
+                                };
+                                if prop.ends_with("inline") {
+                                    edges.left = a; edges.right = b;
+                                } else {
+                                    edges.top = a; edges.bottom = b;
+                                }
+                                true
+                            }
+                            _ => false,
+                        }
+                    }
+                };
+                if ok { applied.push(prop.clone()); }
+                else { dropped.push((prop.clone(),
+                    format!("unparseable {prop} '{v}'"))); }
             }
             "margin-inline-start" | "margin-left" | "margin-inline-end"
             | "margin-right" | "margin-top" | "margin-bottom"
@@ -2172,5 +2288,45 @@ mod tests {
         assert!(r.dropped.is_empty(), "{:?}", r.dropped);
         assert_eq!(grid_tracks("repeat(3, minmax(0, 1fr))").len(), 3);
         assert_eq!(grid_tracks("minmax(0, 1fr)"), vec![(1.0, None)]);
+    }
+
+    #[test]
+    fn app_css_layer_media_and_logical_shorthands() {
+        // .skip-link shape: @layer base decls apply, focus-visible
+        // layer removes the off-canvas transform only when focused.
+        let n = node(r#"{"kind":"box","style":{
+            "position":"fixed",
+            "variants":{
+              "@layer base":{"transform":"translateY(-200%)","gap":4},
+              "@layer base:focus-visible":{"transform":"none"},
+              "@media (min-width: 700px)":{"opacity":0.5},
+              "@media (prefers-color-scheme: light)":{"opacity":0.1}},
+            "extra":{"padding-inline":"0.5rem",
+                     "inset-block":"2px 4px",
+                     "line-height":"140%",
+                     "clip":"rect(0, 0, 0, 0)"}}}"#);
+        let env = SurfaceEnv { viewport_width_px: 800.0,
+            ..Default::default() };
+        let r = resolve_style(&n, &env, &NodeState::default());
+        assert_eq!(r.style.transform.as_deref(),
+            Some("translateY(-200%)"));
+        assert_eq!(r.style.gap, Some(4.0));
+        assert_eq!(r.style.opacity, Some(0.5));
+        assert_eq!(r.style.padding.unwrap().left, 8.0);
+        assert_eq!(r.style.padding.unwrap().right, 8.0);
+        let inset = r.style.inset.unwrap();
+        assert_eq!(inset.top, Some(Length::Px(2.0)));
+        assert_eq!(inset.bottom, Some(Length::Px(4.0)));
+        assert_eq!(r.style.line_height_ratio, Some(1.4));
+        assert_eq!(r.style.line_height, None);
+        assert_eq!(r.style.visibility.as_deref(), Some("hidden"));
+        let rf = resolve_style(&n, &env, &NodeState {
+            focus_visible: true, ..Default::default() });
+        assert_eq!(rf.style.transform.as_deref(), Some("none"));
+        // not-sr-only clip:auto restores visibility.
+        let n2 = node(r#"{"kind":"box","style":{"visibility":"hidden",
+            "extra":{"clip":"auto"}}}"#);
+        let r2 = resolve_style(&n2, &env, &NodeState::default());
+        assert_eq!(r2.style.visibility.as_deref(), Some("visible"));
     }
 }

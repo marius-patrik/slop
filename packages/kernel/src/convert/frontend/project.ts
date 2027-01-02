@@ -69,6 +69,7 @@ export function scanAppCss(root: string):
     { cssClasses: CssClassTable; cssVars: Record<string, string> } {
   const cssClasses: CssClassTable = {};
   const cssVars: Record<string, string> = {};
+  const darkVars: Record<string, string> = {};
   let cssFiles: string[] = [];
   try {
     cssFiles = execSync("git ls-files '*.css'", { cwd: root,
@@ -84,8 +85,12 @@ export function scanAppCss(root: string):
         entry.variantDecls.push(...v.variantDecls);
       }
       Object.assign(cssVars, parsed.vars);
+      Object.assign(darkVars, parsed.darkVars);
     } catch { /* unreadable css: classes stay unknown losses */ }
   }
+  // Surfaces render the dark theme: .dark definitions override the
+  // :root defaults regardless of stylesheet order.
+  Object.assign(cssVars, darkVars);
   return { cssClasses, cssVars };
 }
 

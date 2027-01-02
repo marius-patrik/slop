@@ -114,9 +114,15 @@ fn node_at<'a>(root: &'a Node, path: &[usize]) -> &'a Node {
 }
 
 fn is_row(n: &Node) -> bool {
-    n.kind == Kind::Row
-        || n.style.flex_direction.as_deref() == Some("row")
-        || n.kind == Kind::Table
+    // CSS flex containers default to row (display:flex with no
+    // flex-direction), same rule as the Rune surface.
+    match n.style.flex_direction.as_deref() {
+        Some("row") | Some("row-reverse") => true,
+        Some("column") | Some("column-reverse") => false,
+        _ => n.kind == Kind::Row || n.kind == Kind::Table
+            || matches!(n.style.display.as_deref(),
+                Some("flex") | Some("inline-flex")),
+    }
 }
 
 fn is_container(n: &Node) -> bool {
@@ -202,7 +208,76 @@ fn intrinsic_uncached(n: &Node) -> (u16, u16) {
     if let Some(Length::Px(px)) = n.style.height {
         h = rows(px);
     }
-    (w + pw + border, h + ph + border)
+    let mut w = w + pw + border;
+    if let Some(Length::Px(px)) = n.style.max_width {
+        w = w.min(cols(px));
+    }
+    if let Some(Length::Px(px)) = n.style.min_width {
+        w = w.max(cols(px));
+    }
+    (w, h + ph + border)
+}
+
+/// Height in rows when laid out at `width` cells: wrapping text
+/// takes as many rows as its wrapped lines (intrinsic height is
+/// one row, which overlapped following content in narrow boxes).
+fn height_at_width(n: &Node, width: u16) -> u16 {
+    if let Some(Length::Px(px)) = n.style.height {
+        return rows(px);
+    }
+    let pad = n.style.padding.unwrap_or_default();
+    let border = if n.style.border_width.unwrap_or(0.0) > 0.0 { 2 } else { 0 };
+    let inner_w = width
+        .saturating_sub(cols(pad.left) + cols(pad.right) + border)
+        .max(1);
+    let content = match n.kind {
+        Kind::Text => {
+            let t = n.text.as_deref().unwrap_or("");
+            if matches!(n.style.white_space.as_deref(),
+                Some("nowrap") | Some("pre")) {
+                1
+            } else {
+                // Greedy word wrap, same as paint.
+                let mut lines = 1u16;
+                let mut cur = 0usize;
+                for word in t.split_whitespace() {
+                    let wl = word.chars().count();
+                    if cur == 0 {
+                        cur = wl;
+                    } else if cur + 1 + wl <= inner_w as usize {
+                        cur += 1 + wl;
+                    } else {
+                        lines += 1;
+                        cur = wl;
+                    }
+                    while cur > inner_w as usize {
+                        lines += 1;
+                        cur -= inner_w as usize;
+                    }
+                }
+                lines
+            }
+        }
+        _ if n.children.is_empty() => intrinsic(n).1
+            .saturating_sub(rows_floor(pad.top) + rows_floor(pad.bottom)
+                + border),
+        _ if is_row(n) => flat_kids(n).iter()
+            .map(|c| height_at_width(c, intrinsic(c).0.min(inner_w)))
+            .max().unwrap_or(0),
+        _ => {
+            let flat = flat_kids(n);
+            let gap = rows_floor(n.style.gap.unwrap_or(0.0))
+                * (flat.len() as u16).saturating_sub(1);
+            flat.iter().map(|c| {
+                let cw = match c.style.width {
+                    Some(Length::Px(px)) => cols(px),
+                    _ => intrinsic(c).0.min(inner_w),
+                };
+                height_at_width(c, cw.max(1))
+            }).fold(gap, |a, h| a.saturating_add(h))
+        }
+    };
+    content + rows_floor(pad.top) + rows_floor(pad.bottom) + border
 }
 
 
@@ -454,7 +529,17 @@ fn place(n: &Node, rect: Rect, path: &mut Vec<usize>, out: &mut Layout) {
                 _ if grow > 0.0 => 0,
                 _ => {
                     let (iw, ih) = intrinsic(c);
-                    if row { iw } else { ih }
+                    if row { iw } else {
+                        // Wrapping text height at the width it will
+                        // actually get (max-width capped, else the
+                        // column width), not one row.
+                        let w = match c.style.max_width {
+                            Some(Length::Px(px)) =>
+                                cols(px).min(inner.width),
+                            _ => iw.min(inner.width),
+                        };
+                        height_at_width(c, w.max(1)).max(ih)
+                    }
                 }
             },
         };
@@ -555,6 +640,8 @@ struct Inherited {
     color: Option<Color>,
     font_weight: Option<u16>,
     italic: bool,
+    /// text-align inherits (welcome centre alignment): 1 centre, 2 right.
+    text_align: u8,
 }
 
 fn node_style(n: &Node, focused: bool, inh: Inherited) -> RStyle {
@@ -647,6 +734,12 @@ pub fn render_buffer(buf: &mut Buffer, root_in: &Node, lay: &Layout, state: &Tui
             font_weight: n.style.font_weight.or(parent_inh.font_weight),
             italic: n.style.font_style.as_deref()
                 .map(|v| v == "italic" || v == "oblique").unwrap_or(parent_inh.italic),
+            text_align: match n.style.text_align.as_deref() {
+                Some("center") => 1,
+                Some("right") | Some("end") => 2,
+                Some(_) => 0,
+                None => parent_inh.text_align,
+            },
         };
         inherited.insert(p.path.clone(), inh);
         // Overflow content clips to the buffer (CSS overflow at the
@@ -665,6 +758,21 @@ pub fn render_buffer(buf: &mut Buffer, root_in: &Node, lay: &Layout, state: &Tui
         }
         if n.style.visibility.as_deref() == Some("hidden") {
             continue;
+        }
+        // Off-canvas transform (translateY(-200%) skip link): painted
+        // entirely outside its layout box until a focus variant
+        // removes the transform.
+        if let Some(t) = &n.style.transform {
+            let off = ["translateX(", "translateY(", "translate("]
+                .iter().any(|f| {
+                    t.split(f).nth(1)
+                        .map(|rest| rest.split(|c| c == ',' || c == ')')
+                            .filter_map(|a| a.trim().strip_suffix('%'))
+                            .filter_map(|a| a.parse::<f32>().ok())
+                            .any(|p| p.abs() >= 100.0))
+                        .unwrap_or(false)
+                });
+            if off { continue; }
         }
         let focused = focused_path.as_deref() == Some(p.path.as_slice())
             && !focus_styled.contains(&p.path);
@@ -730,9 +838,9 @@ pub fn render_buffer(buf: &mut Buffer, root_in: &Node, lay: &Layout, state: &Tui
                     && text.chars().count() > area.width as usize && area.width > 1 {
                     text = text.chars().take(area.width as usize - 1).collect::<String>() + "…";
                 }
-                let align = match n.style.text_align.as_deref() {
-                    Some("center") => Alignment::Center,
-                    Some("right") | Some("end") => Alignment::Right,
+                let align = match inh.text_align {
+                    1 => Alignment::Center,
+                    2 => Alignment::Right,
                     _ => Alignment::Left,
                 };
                 let mut para = Paragraph::new(text).style(style).alignment(align);
@@ -1158,5 +1266,36 @@ mod tests {
         eprintln!("tui losses {}", ls.len());
         assert!(snap.contains("Welcome to Dockflow"), "{snap}");
         assert!(snap.contains("Explorer"), "{snap}");
+    }
+
+    #[test]
+    fn flex_default_row_wrapping_text_and_sr_only() {
+        // display:flex with no direction is a row; wrapping text
+        // reserves its wrapped rows; sr-only clip hides the node.
+        let tree: Node = serde_json::from_str(r#"{
+          "kind":"col","children":[
+            {"kind":"box","style":{"display":"flex","gap":8},
+             "children":[
+               {"kind":"text","text":"left"},
+               {"kind":"text","text":"right"}]},
+            {"kind":"box","style":{"max_width":{"unit":"px","value":80}},
+             "children":[
+               {"kind":"text","text":"one two three four five six"}]},
+            {"kind":"text","text":"after"},
+            {"kind":"box","style":{"position":"absolute",
+              "visibility":"hidden",
+              "width":{"unit":"px","value":1},
+              "height":{"unit":"px","value":1}},
+             "children":[{"kind":"text","text":"Skip to workspace"}]}
+          ]}"#).unwrap();
+        let snap = snapshot_text(&tree, 40, 12, &TuiState::default());
+        let lines: Vec<&str> = snap.lines().collect();
+        assert!(lines[0].contains("left") && lines[0].contains("right"),
+            "{snap}");
+        // Wrapped text (10 cols) takes 3 rows, then "after".
+        let after = lines.iter().position(|l| l.contains("after"))
+            .expect("after row");
+        assert!(after >= 4, "after at row {after}\n{snap}");
+        assert!(!snap.contains("Skip to workspace"), "{snap}");
     }
 }

@@ -13,7 +13,7 @@ import { hostImportLossMessage } from "../host";
 export type ImportResolver = (source: string, fromFile: string) =>
   { resolved: string | null; kind: ModuleImport["kind"] };
 
-const ASSET_RE = /\.(css|scss|sass|less|svg|png|jpe?g|gif|webp|avif|ico|woff2?|ttf|otf|mp3|mp4|webm|wasm|json|md|txt|html)$/i;
+const ASSET_RE = /\.(css|scss|sass|less|svg|png|jpe?g|gif|webp|avif|ico|woff2?|ttf|otf|mp3|mp4|webm|wasm|md|txt|html)$/i;
 const HOOK_RE = /^use[A-Z0-9]/;
 
 export type CvaDef = {
@@ -804,9 +804,34 @@ export type LoweredModule = {
  *  variant; @utility name { } is a Tailwind v4 custom utility class;
  *  nested rules (&:hover, descendants) and @apply expand. */
 export function parseCss(text: string):
-    { classes: CssClassTable; vars: Record<string, string> } {
+    { classes: CssClassTable; vars: Record<string, string>;
+      darkVars: Record<string, string> } {
   const classes: CssClassTable = {};
   const vars: Record<string, string> = {};
+  const darkVars: Record<string, string> = {};
+  // Custom properties are scoped: only :root/html/@theme definitions
+  // are global defaults, .dark definitions override them in dark,
+  // and .light / conditional (html[data-density=...]) / component
+  // definitions must never poison the global table (a .light
+  // --background recorded last turned the whole shell white).
+  const recordVars = (selector: string, atVariant: string | null,
+      decls: StyleDecl[]) => {
+    const customs = decls.filter((d) => d.property.startsWith("--"));
+    if (!customs.length) return;
+    let target: Record<string, string> | null = null;
+    if (atVariant && /^@(media|supports|container)\b/.test(atVariant)) {
+      if (/prefers-color-scheme:\s*dark/.test(atVariant)) target = darkVars;
+    } else if (/\.dark\b|\[data-theme=["']?dark/.test(selector)) {
+      target = darkVars;
+    } else if (/\.light\b|\[data-theme=["']?light/.test(selector)) {
+      target = null;
+    } else if (/^(:root|html|:host|\*|body)$/.test(selector.trim())
+        || selector.trim() === "@theme" || selector.trim() === "") {
+      target = vars;
+    }
+    if (!target) return;
+    for (const d of customs) target[d.property.slice(2)] = d.value;
+  };
   const clean = text.replace(/\/\*[\s\S]*?\*\//g, "");
 
   const entryFor = (name: string) =>
@@ -846,7 +871,6 @@ export function parseCss(text: string):
     if (!/^(--)?-?[a-z][a-z0-9-]*$/.test(property) || !value) return;
     if (/[`]|\$\{|=>|</.test(value)) return; // JS, not CSS
     decls.push({ property, value });
-    if (property.startsWith("--")) vars[property.slice(2)] = value;
   };
   // Split a rule body into declarations and nested rules.
   const parseBody = (body: string): { decls: StyleDecl[];
@@ -906,6 +930,7 @@ export function parseCss(text: string):
       if (/\b(function|return|const|let|var|import|export)\b/
           .test(rawSel.replace(/\[[^\]]*\]/g, ""))) continue;
       const sel = rawSel.replace(/\s+/g, " ");
+      recordVars(sel, atVariant, decls);
       const simple = sel.match(
         /^\.([A-Za-z_][\w-]*)(?:::?([a-z-]+)(?:\([^)]*\))?)?$/);
       if (simple) {
@@ -931,7 +956,8 @@ export function parseCss(text: string):
       }
     }
     if (!selectorText.trim()) {
-      // Bare block (style-string fragment): vars already recorded.
+      // Bare block (style-string fragment): vars are local defaults.
+      recordVars("", atVariant, decls);
       for (const [nsel, nbody] of nested) applyRule(nsel, nbody, atVariant);
     }
   };
@@ -948,6 +974,7 @@ export function parseCss(text: string):
       const variant = `@${name}${rest.trim() ? ` ${rest.trim()}` : ""}`;
       if (parentSel) {
         const { decls, nested } = parseBody(body);
+        recordVars(parentSel, variant, decls);
         for (const cls of subjectClasses(parentSel))
           addDecls(cls, variant, decls);
         for (const [nsel, nbody] of nested)
@@ -958,8 +985,9 @@ export function parseCss(text: string):
       return;
     }
     if (name === "keyframes" || name.endsWith("keyframes")) return;
-    // @theme/@font-face/@page/@property/...: record vars only.
-    parseBody(body);
+    // @theme vars are global defaults; @font-face/@page/@property
+    // bodies carry no global custom properties.
+    if (name === "theme") recordVars("@theme", null, parseBody(body).decls);
   };
   const parseRules = (text: string, atVariant: string | null) => {
     let i = 0;
@@ -1000,13 +1028,58 @@ export function parseCss(text: string):
       continue;
     applyRule(prelude, rm[2]!, null);
   }
-  return { classes, vars };
+  return { classes, vars, darkVars };
 }
 
 export function lowerModule(id: string, source: string,
                             resolve: ImportResolver,
                             opts: { cssClasses?: CssClassTable;
                               cssVars?: Record<string, string> } = {}): LoweredModule {
+  // JSON imports are data modules (bundler semantics: default export
+  // is the parsed value, top-level keys are named exports), not
+  // host assets — stubbing package.json rendered "[function]".
+  if (id.endsWith(".json")) {
+    const toExpr = (v: unknown): Expr =>
+      v === null || typeof v === "string" || typeof v === "number"
+        || typeof v === "boolean"
+        ? { k: "lit", value: v as string | number | boolean | null }
+        : Array.isArray(v)
+          ? { k: "array", items: v.map(toExpr) }
+          : { k: "object", props: Object.entries(v as object).map(
+              ([key, value]) => ({ key, value: toExpr(value),
+                kind: "init" as const })) };
+    let data: unknown = null;
+    const losses: Loss[] = [];
+    try { data = JSON.parse(source); }
+    catch (e) {
+      losses.push({ tier: "T2", construct: "convert/json-parse",
+        file: id, line: 1, message: `invalid JSON: ${String(e)}` });
+    }
+    const body: Stmt[] = [{
+      k: "var", kind: "const",
+      decls: [{ pattern: { k: "name", name: "__json_default" },
+        init: toExpr(data) }],
+    }];
+    const names = [{ local: "__json_default", exported: "default" }];
+    if (data && typeof data === "object" && !Array.isArray(data)) {
+      for (const key of Object.keys(data)) {
+        if (!/^[A-Za-z_$][\w$]*$/.test(key) || key === "default") continue;
+        body.push({ k: "var", kind: "const", decls: [{
+          pattern: { k: "name", name: key },
+          init: { k: "member",
+            object: { k: "name", name: "__json_default" }, name: key },
+        }] });
+        names.push({ local: key, exported: key });
+      }
+    }
+    body.push({ k: "export", names,
+      default: { k: "name", name: "__json_default" } });
+    return {
+      module: { id, imports: [], exports: names, types: [], body,
+        losses, lineCount: source.split("\n").length },
+      components: [], functions: [],
+    };
+  }
   const ctx = new Ctx(id, source);
   ctx.cssClasses = opts.cssClasses ?? {};
   ctx.cssVars = {}; // local only; app vars reach emission separately
@@ -1015,7 +1088,7 @@ export function lowerModule(id: string, source: string,
   {
     const local = parseCss(source);
     ctx.localCssClasses = local.classes;
-    Object.assign(ctx.cssVars, local.vars);
+    Object.assign(ctx.cssVars, local.vars, local.darkVars);
   }
   const { program, errors } = parseModule(id, source);
   for (const e of errors)

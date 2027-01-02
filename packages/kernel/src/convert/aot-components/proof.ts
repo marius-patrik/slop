@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { componentClosure } from "./closure";
 import { emitCrate, lossSummary } from "./emit";
 import { deriveRemBase } from "./rem-base";
+import { scanAppCss } from "../frontend/project";
 
 const DOCKFLOW = "/home/hatch/workspace/dockflow";
 const SURFACES = join(import.meta.dir, "..", "..", "..", "..", "..", "packages", "surfaces");
@@ -155,14 +156,17 @@ fn main() {
 if (import.meta.main) {
   const outDir = process.argv[2] ?? "/home/hatch/workspace/tmp-work/wf2-proof";
   const files = process.argv.slice(3).length ? process.argv.slice(3) : PROOF_FILES;
+  const appCss = scanAppCss(DOCKFLOW);
   const { modules, components, files: seenFiles } =
-    componentClosure(DOCKFLOW, files);
+    componentClosure(DOCKFLOW, files, 600, appCss);
   console.log(`closure: ${seenFiles.length} modules, ${components.length} components`);
   const remBase = deriveRemBase(DOCKFLOW);
   console.log(`rem base: ${remBase.px}px (${remBase.source})`);
   const result = emitCrate(modules, components, {
     appPath: DOCKFLOW,
     remBasePx: remBase.px,
+    cssVars: appCss.cssVars,
+    cssClasses: appCss.cssClasses,
     outDir, crateName: "wf2-proof",
     surfaceNodePath: join(SURFACES, "crates/surface-node"),
     mainRs,
