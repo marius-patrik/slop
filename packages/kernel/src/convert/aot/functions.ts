@@ -93,7 +93,7 @@ export function isCopyFile(f: string): boolean {
 
 /** module id -> Rust path segments under crate:: (mirrored tree). */
 export function moduleSegments(id: string): string[] {
-  const noExt = id.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs|json)$/, "");
+  const noExt = id.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs|json|yaml|yml)$/, "");
   return noExt.split("/").map(sanitizeMod);
 }
 export function moduleRustPath(id: string,
@@ -101,7 +101,7 @@ export function moduleRustPath(id: string,
   const segs = moduleSegments(id);
   // foo.ts + foo/ sibling: children live under foo_children in the
   // module tree (emitLibTree), so paths through foo must say so.
-  const raw = id.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs|json)$/, "").split("/");
+  const raw = id.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs|json|yaml|yml)$/, "").split("/");
   for (let i = 0; i < segs.length - 1; i++)
     if (emitModuleIds?.has(raw.slice(0, i + 1).join("/")))
       segs[i] = segs[i] + "_children";
@@ -209,7 +209,7 @@ export async function convertFunctions(
   if (opts.limit) emitFiles = emitFiles.slice(0, opts.limit);
   const emitSet = new Set(emitFiles);
   const emitModuleIds = new Set(emitFiles.map((f) =>
-    f.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs|json)$/, "")));
+    f.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs|json|yaml|yml)$/, "")));
 
   // Split-crate plan: one crate per package group, merged by strongly
   // connected component (DockFlow packages/client<->lib<->server<->plugins
@@ -436,7 +436,7 @@ export async function convertFunctions(
     // __slop/. Stem collisions (foo.ts + foo.tsx) cannot both be foo.rs:
     // the later one is <stem>.<ext>.rs, named as a loss.
     const relRs = inplaceRsPath(file, emitFiles);
-    if (relRs !== file.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs|json)$/, ".rs"))
+    if (relRs !== file.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs|json|yaml|yml)$/, ".rs"))
       losses.push({ tier: "T1", construct: "aot/inplace-collision", file,
         line: 1, message: `${file} stem collides with another emitted ` +
           `module; emitted as ${relRs} instead of in-place .rs` });
@@ -568,7 +568,7 @@ export async function convertFunctions(
   const initRsFor = (files: string[]): string => {
     // __init paths resolve inside this crate: local segment convention.
     const localIds = new Set(files.map((f) =>
-      f.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs|json)$/, "")));
+      f.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs|json|yaml|yml)$/, "")));
     const entries = files.map((file) =>
       `    (${rustStr(file)}, &[${initDepsOf(file)
         .map((d) => `${depEnsurePath(file, d)} as fn()`).join(", ")}], ` +
@@ -754,10 +754,10 @@ async function indexTree(root: string, files: string[]): Promise<Map<string, Mod
  *  Stem collisions (foo.ts + foo.tsx in one dir) cannot both be foo.rs;
  *  the first (sorted) keeps foo.rs, later ones are <stem>.<ext>.rs. */
 export function inplaceRsPath(file: string, emitFiles: string[]): string {
-  const stem = file.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs|json)$/, "");
+  const stem = file.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs|json|yaml|yml)$/, "");
   const ext = file.slice(stem.length + 1);
   const rivals = emitFiles
-    .filter((f) => f.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs|json)$/, "") === stem)
+    .filter((f) => f.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs|json|yaml|yml)$/, "") === stem)
     .sort();
   return rivals.length > 1 && rivals[0] !== file
     ? `${stem}.${ext}.rs` : `${stem}.rs`;
@@ -1192,7 +1192,7 @@ function planSplitCrates(emitFiles: string[],
       if (!idsCache.has(crateName)) {
         const c = crates.find((x) => x.name === crateName)!;
         idsCache.set(crateName, new Set(c.files.map((f) =>
-          f.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs|json)$/, ""))));
+          f.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs|json|yaml|yml)$/, ""))));
       }
       return idsCache.get(crateName)!;
     },
@@ -1248,7 +1248,7 @@ function emitSplitLayout(outDir: string, split: SplitPlan,
     node.set(segs[segs.length - 1]!, leaf);
   };
   const globalIds = new Set(emitFiles.map((f) =>
-    f.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs|json)$/, "")));
+    f.replace(/\.(tsx?|mts|cts|jsx?|mjs|cjs|json|yaml|yml)$/, "")));
   for (const c of split.crates) {
     const ident = c.name.replace(/-/g, "_");
     if (c.partitioned) {
